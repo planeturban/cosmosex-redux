@@ -1,0 +1,82 @@
+From 5bfa2e508e663f00816a7f11404774c06f182f70 Mon Sep 17 00:00:00 2001
+From: Atarinside <Atarinside@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:17:56 +0100
+Subject: [PATCH] ce_main_app: Fsfirst(): DOS attributes only on FAT and exFAT
+
+For every entry of a folder, appendFoundToFindStorage() opens the file
+to ask for its DOS attributes (FAT_IOCTL_GET_ATTRIBUTES). Only FAT (and
+exFAT in recent kernels) has them; on a network share each open and
+close is a round trip to the server. On a Samba share, Fsfirst() on a
+folder of 79 files spent 460 ms on these opens alone and 0.5 s in total:
+the ST gave up, the log showed "TX/RX limits for HANS are probably
+wrong" and "readHeader couldn't synchronize", and TOS said the folder
+wasn't found. A folder of 69 files was just under the limit, so a
+folder near it worked one time in two.
+
+The file system type is now asked once per folder (statfs) and the
+attributes only on FAT (MSDOS_SUPER_MAGIC: msdos and vfat) and exFAT.
+On a FAT USB stick nothing changes. When statfs fails, it works as
+before.
+---
+ ce_main_app/translated/dirtranslator.cpp | 31 ++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/ce_main_app/translated/dirtranslator.cpp b/ce_main_app/translated/dirtranslator.cpp
+index 8f81045..d22487c 100644
+--- a/ce_main_app/translated/dirtranslator.cpp
++++ b/ce_main_app/translated/dirtranslator.cpp
+@@ -11,6 +11,7 @@
+ #include <errno.h>
+ 
+ #include <sys/ioctl.h>
++#include <sys/vfs.h>
+ #include <linux/msdos_fs.h>
+ 
+ #include "global.h"
+@@ -25,6 +26,32 @@
+ // TOS 1.x cannot display size with more than 8 digits
+ //#define GEMDOS_FILE_MAXSIZE (100*1000*1000-1)
+ 
++#ifndef MSDOS_SUPER_MAGIC
++#define MSDOS_SUPER_MAGIC   0x4d44
++#endif
++#ifndef EXFAT_SUPER_MAGIC
++#define EXFAT_SUPER_MAGIC   0x2011BAB0
++#endif
++
++// Is this host folder on FAT or exFAT? The DOS attributes (read only, hidden, system) only exist there
++// (exFAT answers the same ioctl in recent kernels).
++// On a network share (CIFS, NFS) asking for them means opening every file, one network round trip each:
++// Fsfirst() on a folder of 80 files then takes 0.5 s, long enough for the ST to give up ("folder not found").
++static bool hostPathIsFat(const std::string &path)
++{
++    static std::string lastPath;
++    static bool lastIsFat = true;
++
++    if(path != lastPath) {
++        struct statfs sfs;
++        lastIsFat = (statfs(path.c_str(), &sfs) != 0) || (sfs.f_type == MSDOS_SUPER_MAGIC) ||
++                    (sfs.f_type == (typeof(sfs.f_type)) EXFAT_SUPER_MAGIC);   // unknown: as before
++        lastPath  = path;
++    }
++
++    return lastIsFat;
++}
++
+ DirTranslator::DirTranslator()
+ {
+     fsDirs.count    = 0;
+@@ -367,8 +394,8 @@ void DirTranslator::appendFoundToFindStorage(std::string &hostPath, const char *
+         return; // not matching? quit
+     }
+ 
+-    // get MS-DOS VFAT attributes
+-    {
++    // get MS-DOS VFAT attributes (only on FAT, see hostPathIsFat())
++    if(hostPathIsFat(hostPath)) {
+         int fd = open(fullEntryPath.c_str(), O_RDONLY);
+         if(fd >= 0) {
+             __u32 dosattrs = 0;
+-- 
+2.43.0
+

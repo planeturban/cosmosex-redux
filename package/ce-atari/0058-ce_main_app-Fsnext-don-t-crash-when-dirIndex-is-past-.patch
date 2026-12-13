@@ -1,0 +1,42 @@
+From 7e66aeb9ed7edffc3cb691da3df5da8a0c5cd1a6 Mon Sep 17 00:00:00 2001
+From: Atarinside <Atarinside@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:35:51 +0100
+Subject: [PATCH] ce_main_app: Fsnext(): don't crash when dirIndex is past the end
+
+onFsnext() computes dtaRemaining = fs->count - dirIndex and only checks
+it for 0. When the ST asks for an index past the end, dtaRemaining is
+negative, dtaToSend becomes negative and addDataBfr() gets a negative
+size: memcpy() copies gigabytes and the app dies with SIGSEGV (the
+CosmosEx beeps and restarts every few seconds).
+
+Seen on a TT030 (TOS 3.06) browsing folders of a Samba share with the
+desktop: the same DTA is used by another Fsfirst() in between, the find
+storage now holds fewer entries, and the next Fsnext() asks for e.g.
+index 9 of 7 or 11 of 10. Core dump: SIGSEGV in memcpy called from
+AcsiDataTrans::addDataBfr() from TranslatedDisk::onFsnext().
+
+An index out of range now answers ENMFIL (no more files) and is logged.
+---
+ ce_main_app/translated/translateddisk_gemdos.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/ce_main_app/translated/translateddisk_gemdos.cpp b/ce_main_app/translated/translateddisk_gemdos.cpp
+index 33a94ec..eef4641 100644
+--- a/ce_main_app/translated/translateddisk_gemdos.cpp
++++ b/ce_main_app/translated/translateddisk_gemdos.cpp
+@@ -321,6 +321,12 @@ void TranslatedDisk::onFsnext(BYTE *cmd)
+ 
+     int dtaRemaining = fs->count - dirIndex;                    // calculate how many we have until the end
+ 
++    if(dirIndex < 0 || dtaRemaining < 0) {                      // index past the end (e.g. findStorage reused by another Fsfirst()) - would copy a negative size and crash
++        Debug::out(LOG_ERROR, "TranslatedDisk::onFsnext(%08x) - dirIndex %d out of range (count %d)", dta, dirIndex, fs->count);
++        dataTrans->setStatus(ENMFIL);                           // no more files!
++        return;
++    }
++
+     if(dtaRemaining == 0) {                                     // nothing more to transfer?
+         Debug::out(LOG_DEBUG, "TranslatedDisk::onFsnext(%08x) - no more DTA remaining", dta);
+ 
+-- 
+2.43.0
+
